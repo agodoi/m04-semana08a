@@ -2,7 +2,7 @@
 
 ## Terças e quintas. Professor de horário parcial. Nesses 2 dias, podem contar comigo!
 
-# Semama 08 - Sistema de disparo de atuadores
+# Semana 08a - Sistema de disparo de atuadores
 
 ## Impactos no seu Projeto
 
@@ -82,17 +82,15 @@ Dicas importante: caso o seu ESP32 esteja detectando valores malucos do pino no 
 ---
 # Fazendo seu ESP32 Dormir
 
-O ESP32 pode dormir dormir teoricamente por 136 anos, porque seu relógio interno pode contar até 2^64 microsegundos.
+O sono profundo reduz o consumo enquanto o ESP32 aguarda um evento de despertar. O tempo máximo disponível depende do modelo e da configuração; a duração prática também depende da alimentação.
 
-Claro que não poderemos testar isso, porque uma bateria não duraria todo esse tempo.
+O exemplo a seguir mantém um LED aceso por 3 segundos e coloca o ESP32 em sono profundo por 7 segundos.
 
-Esse código exemplo faz um pisca-pisca dormir por 10s.
-
-Note que você nunca usará o **void loop()** novamente se usar o recurso do sono profundo, porque o ESP32 se reinicia todas as vezes que ele acorda. Portanto, seu código do projeto deverá estar todo dentro do **void setup()**.
+Ao despertar do sono profundo, o ESP32 reinicia e executa novamente o `setup()`. O `loop()` pode ser usado normalmente enquanto a placa estiver acordada; neste exemplo, a placa volta a dormir antes de alcançá-lo.
 
 No modo **sono profundo**, as varáveis da RAM são reiniciada a cada vez que o ESP32 acordar. Portanto, prepare seu código para "perder" dados no modo sono profundo.
 
-No modo profundo, o ESP32 consome 10uA (microAmpères). **Isso é 2000x menor que a corrente de um LED vermelho**.
+O consumo em sono profundo depende do modelo do ESP32, das configurações e dos componentes da placa de desenvolvimento, como reguladores e LEDs. Confira o datasheet e meça a corrente da sua montagem antes de estimar a autonomia da bateria.
 
 
 ## Código 1: Faz um LED acender por 3s e hibernar por 7s
@@ -138,88 +136,70 @@ void loop() {
 ```
 
 ---
-## Código 2: Faz publicação no Ubidots e Hiberna
+## Código 2: Publicação no broker local e sono profundo
 
-```
-#include "UbidotsEsp32Mqtt.h"
+Neste exemplo, o ESP32 lê um botão, encaminha seu estado ao broker MQTT local e depois entra em sono profundo. Ao acordar, reinicia e repete o processo.
 
-const char *WIFI_SSID = ""; // Put here your Wi-Fi SSID
-const char *WIFI_PASS = ""; // Put here your Wi-Fi password
+### Preparação
 
-const char *UBIDOTS_TOKEN = "PEGAR O TOKEN INDIVIDUAL QUE CHEGOU NO SLACK DO SEU GRUPO"; // Token do Ubidots
-const char *DEVICE_LABEL = "coloque_um_nome_sem_caracteres_especiais"; // Nome do dispositivo
-const char *VARIABLE_LABEL1 = "sua variável"; // Variável 1
-const char *VARIABLE_LABEL2 = "sua variável"; // Variável 2
-const char *CLIENT_ID = ""; // Identificador único para o cliente
+1. Coloque o arquivo **`inteli_broker.h`**, fornecido pelo professor para a T29, na mesma pasta do sketch `.ino`. Ele já contém as configurações de conexão; não é necessário colocar credenciais no `.ino`.
+2. Instale a biblioteca **PubSubClient, de Nick O’Leary**, pelo Gerenciador de Bibliotecas da Arduino IDE. A biblioteca `WiFi.h` acompanha o suporte ao ESP32.
+3. Escolha um ID livre dentro da faixa do seu grupo. O valor `222` é apenas um exemplo; não use o mesmo ID em duas placas ao mesmo tempo.
+4. Ligue um botão entre o **GPIO 33** e o **GND**. Como usamos `INPUT_PULLUP`, o valor lido é `LOW` quando pressionado e `HIGH` quando solto.
 
-Ubidots ubidots(UBIDOTS_TOKEN, CLIENT_ID); // Instância do Ubidots
+O professor enviará no canal privado de cada grupo os dados da sua instância, incluindo **endereço do editor, endereço do dashboard, usuário, senha exclusiva e faixa de IDs**. Cada grupo deve configurar o próprio Node-RED para receber e exibir os dados de seu dispositivo. O notebook acessa preferencialmente a rede do Inteli; o ESP32 se conecta à rede IoT da sala.
 
-uint8_t pinPotenciometro = 34;
-uint8_t pinBotao = 33;
-uint8_t pinLED = 2;
+```cpp
+#include "inteli_broker.h"  // Arquivo fornecido pelo professor.
+#include <esp_sleep.h>
 
-/****************************************
- * Auxiliar Functions
- ****************************************/
-
-void callback(char *topic, byte *payload, unsigned int length) {
-  Serial.print("Message arrived [");
-  Serial.print(topic);
-  Serial.print("] ");
-  for (int i = 0; i < length; i++) {
-    Serial.print((char)payload[i]);
-  }
-  Serial.println();
-}
-
-/****************************************
- * Main Functions
- ****************************************/
+const int ID_DISPOSITIVO = 222; // Substitua por um ID livre da faixa do grupo.
+const int PINO_BOTAO = 33;
+const unsigned long TEMPO_ACORDADO_MS = 6000;
+const uint64_t TEMPO_SONO_US = 5ULL * 1000000ULL;
 
 void setup() {
-  // Configuração inicial
   Serial.begin(115200);
-  ubidots.setDebug(true); // Habilita mensagens de debug
-  ubidots.connectToWifi(WIFI_SSID, WIFI_PASS);
-  ubidots.setCallback(callback);
-  ubidots.setup();
-  ubidots.reconnect();
-  pinMode(pinBotao, INPUT_PULLUP);
-  pinMode(pinPotenciometro, INPUT);
-  pinMode(pinLED, OUTPUT);
+  pinMode(PINO_BOTAO, INPUT_PULLUP);
 
-  // Publica os dados antes de entrar no modo de sono profundo
-  if (!ubidots.connected()) {
-    ubidots.reconnect();
+  // Conecta o ESP32 ao Wi-Fi e ao broker usando o cabeçalho da turma.
+  InteliBroker.begin(ID_DISPOSITIVO);
+
+  int botaoPressionado = (digitalRead(PINO_BOTAO) == LOW) ? 1 : 0;
+  Serial.printf("Botão pressionado: %d\n", botaoPressionado);
+
+  // Adiciona a leitura à próxima mensagem periódica de telemetria.
+  InteliBroker.send("botao", botaoPressionado);
+
+  // Mantém o cliente ativo por tempo suficiente para a publicação periódica.
+  unsigned long inicio = millis();
+  while (millis() - inicio < TEMPO_ACORDADO_MS) {
+    InteliBroker.loop();
+    delay(10);
   }
 
-  // Lê os valores dos sensores
-  float value1 = analogRead(pinPotenciometro);
-  bool value2 = digitalRead(pinBotao);
-
-  // Exibe os valores no monitor serial
-  Serial.println("Lendo dados:");
-  Serial.println(value1);
-  Serial.println(value2);
-
-  // Publica os valores no Ubidots
-  ubidots.add(VARIABLE_LABEL1, value1);
-  ubidots.add(VARIABLE_LABEL2, value2);
-  ubidots.publish(DEVICE_LABEL);
-  
-  Serial.println("Dados enviados para o Ubidots.");
-
-  // Configura o sono profundo por 5 segundos
-  Serial.println("Entrando em sono profundo por 5 segundos...");
-  esp_sleep_enable_timer_wakeup(5 * 1000000); // Tempo em microsegundos
+  Serial.println("Período de publicação encerrado. Indo dormir por 5 segundos.");
+  Serial.flush();
+  esp_sleep_enable_timer_wakeup(TEMPO_SONO_US);
   esp_deep_sleep_start();
 }
 
 void loop() {
-  // O ESP32 nunca chegará aqui no modo de sono profundo
+  // Neste exemplo, o ESP32 entra em sono profundo antes de chegar aqui.
 }
-
 ```
+
+O cabeçalho da semana 05 publica aproximadamente a cada **5 segundos** quando está conectado. `InteliBroker.send()` apenas prepara o campo adicional; `InteliBroker.loop()` mantém a conexão e executa a publicação periódica. O intervalo acordado de 6 segundos começa **após a conexão**. Se a conexão inicial demorar, a primeira publicação pode ocorrer logo no início desse intervalo, e uma publicação adicional pode ocorrer antes do sono. O campo `botao` é limpo após a tentativa de publicação e só aparece na mensagem que o contém; as demais incluem a telemetria padrão.
+
+O tópico segue `inteli/iot/<ID>/telemetria`. Para o ID 222, por exemplo, o tópico é `inteli/iot/222/telemetria` e uma mensagem pode ser:
+
+```json
+{"device":222,"seq":1,"rssi":-65,"uptime_ms":5300,"reconnects":1,"botao":1}
+```
+
+Os valores são ilustrativos. No Node-RED, o grupo deve assinar o tópico do próprio dispositivo, interpretar o JSON e apresentar o campo `botao`. Uma mensagem sem esse campo não é uma nova leitura do botão. O cabeçalho também envia `rssi` e outros dados de telemetria.
+
+**Atenção:** a biblioteca não informa ao sketch se o broker recebeu a mensagem. Aguardar o intervalo não garante a entrega; verifique as mensagens no Node-RED. Caso a conexão caia ou haja reinício durante uma tentativa, o valor pode não chegar. O tempo total de cada ciclo inclui conexão, período acordado e sono. Ao despertar, o ESP32 reinicia e a contagem `seq` do cabeçalho recomeça; não a interprete como uma sequência contínua entre ciclos.
 
 
 ---
@@ -231,117 +211,47 @@ Com o UML, é possível especificar, visualizar, construir e documentar artefato
 
 O UML oferece uma variedade de diagramas e vamos focar no Diagrama de Sequência: é um tipo de diagrama de interação que mostra como os objetos interagem em um determinado cenário de tempo. Ele ilustra a sequência de mensagens trocadas entre os objetos e são essenciais para modelar interações dinâmicas em sistemas de software. 
 
-Vamos a um exemplo:
+Vamos representar o fluxo do **Código 2**. O broker recebe a publicação e a encaminha aos clientes inscritos no tópico; o Node-RED configura a visualização dos dados.
 
-### Diagrama UML Completo
+### Diagrama de sequência: publicação e sono profundo
 
-```
-+-------------------+                +-------------------+                +-------------------+
-|       ESP32       |                |      Ubidots      |                |       Sensor       |
-|-------------------|                |-------------------|                |-------------------|
-| - pinLED: int     |                | - token: String   |                | - value: float    |
-| - pinButton: int  |                | - clientId: String|                |-------------------|
-| - pinPot: int     |                |-------------------|                | + readAnalog()    |
-|-------------------|                | + connectToWifi() |                | + readDigital()   |
-| + setup()         |                | + setDebug()      |                |-------------------|
-| + callback()      |                | + reconnect()     |                          |     
-|-------------------|                | + add()           |                          |
-        |                            | + publish()       |                          |
-        |                                    |                                      |
-        +------------------------------------+--------------------------------------+
-                           usa                               lê
-
-Diagrama de Sequência:
------------------------------------------------------------------------------------------
-ESP32 -> ESP32: setup()
-ESP32 -> Serial: Serial.begin(115200)
-ESP32 -> Ubidots: setDebug(true)
-ESP32 -> Ubidots: connectToWifi(WIFI_SSID, WIFI_PASS)
-ESP32 -> Ubidots: setCallback(callback)
-ESP32 -> Ubidots: setup()
-ESP32 -> Ubidots: reconnect()
-
-loop {
-    ESP32 -> Sensor: readAnalog(pinPotentiometro)
-    ESP32 <- Sensor: Retorna valor analógico (float)
-
-    ESP32 -> Sensor: readDigital(pinBotao)
-    ESP32 <- Sensor: Retorna valor digital (bool)
-
-    ESP32 -> Serial: Imprime "Lendo dados: " + valores
-    ESP32 -> Ubidots: add(VARIABLE_LABEL1, value1)
-    ESP32 -> Ubidots: add(VARIABLE_LABEL2, value2)
-    ESP32 -> Ubidots: publish(DEVICE_LABEL)
-
-    ESP32 -> Serial: Imprime "Dados enviados para o Ubidots"
-}
-
-ESP32 -> Serial: Imprime "Indo para sono profundo"
-ESP32 -> ESP32: esp_sleep_enable_timer_wakeup(5 * 1000000)
-ESP32 -> ESP32: esp_deep_sleep_start()
-
+```mermaid
+sequenceDiagram
+    participant E as ESP32
+    participant B as Botão
+    participant M as Broker Mosquitto
+    participant N as Node-RED
+    E->>E: setup e conexão Wi-Fi/MQTT
+    E->>B: Lê estado do botão
+    B-->>E: Pressionado ou solto
+    E->>E: Prepara campo botao com send
+    E->>M: Publica telemetria via loop
+    M-->>N: Encaminha mensagem ao inscrito
+    N->>N: Processa JSON e exibe valor
+    E->>E: Entra em sono profundo
+    Note over E: Ao acordar, reinicia e executa setup
 ```
 
-## Diagrama UML Incompleto
+O diagrama apresenta o caminho esperado quando há conexão. Ele não garante que todas as mensagens sejam recebidas: o ESP32 pode perder a conexão ou dormir após uma tentativa de envio. A conexão e a reconexão são tratadas pelo `inteli_broker.h`; a exibição no dashboard depende da configuração feita pelo grupo.
 
-```
-+-------------------+                +-------------------+
-|       ESP32       |                |      Ubidots      |
-|-------------------|                |-------------------|
-| - pinPot: int     |                | - token: String   |
-| - pinButton: int  |                | - clientId: String|
-|-------------------|                |-------------------|
-| + setup()         |                | + connectToWifi() |
-| + loop()          |                | + add()           |
-|-------------------|                | + publish()       |
-        |                                     |
-        +-------------------------------------+
-                           usa
-```
+### Analisando um fluxo incompleto
 
-Problemas no Diagrama:
------------------------------------------------------------------------------------------
-1. setup():
-    - Conecta ao Wi-Fi diretamente sem verificar status.
-    - Configura o Ubidots, mas não implementa reconexão.
+Imagine um diagrama que mostre apenas a leitura do botão e a entrada em sono profundo. Discuta com o grupo:
 
-2. loop():
-    - Contém lógica redundante e misturada com leitura de sensores e envio.
-    - Não verifica se o Ubidots está conectado antes de publicar.
+- Onde aparecem a conexão Wi-Fi e a conexão MQTT?
+- Como a leitura chega ao broker e ao Node-RED?
+- O que pode acontecer se o ESP32 dormir antes da publicação?
+- O que acontece quando o ESP32 acorda?
+- O diagrama diferencia uma tentativa de publicação da confirmação de recebimento?
 
-3. Relação:
-    - O ESP32 "usa" Ubidots de forma dependente, mas sem tratamento de erros.
-    - Falta de separação entre as tarefas (leitura de sensores, envio de dados, etc.).
+### Problemas comuns em diagramas incompletos
 
-Exemplo de Fluxo de Execução:
------------------------------------------------------------------------------------------
-ESP32 -> Ubidots: connectToWifi(WIFI_SSID, WIFI_PASS)
-ESP32 -> Sensor: analogRead(pinPot)
-ESP32 -> Sensor: digitalRead(pinButton)
-ESP32 -> Ubidots: add(variable, value)
-ESP32 -> Ubidots: publish(device)
-
-Problemas Identificados:
-- O Wi-Fi pode desconectar sem tratamento no código.
-- O código não considera reconexões nem modos de economia de energia.
-- A leitura dos sensores e envio dos dados estão acoplados diretamente no loop(), tornando o código difícil de manter.
-- 
-
-### Problemas Comuns em Diagramas Incompletos
-
-* Ausência de Modularidade: toda a lógica é colocada diretamente no setup() ou loop(), sem métodos auxiliares para leitura de sensores ou envio de dados.
-
-* Falta de Tratamento de Erros: não verifica se a conexão Wi-Fi foi estabelecida antes de tentar enviar dados.
-
-* Não implementa lógica para reconectar ao Ubidots ou ao Wi-Fi.
-
-* Uso Ineficiente de Recursos: não utiliza modos de economia de energia, como o sono profundo.
-
-* As leituras dos sensores são feitas continuamente, sem intervalos controlados por millis().
-
-* Acoplamento Excessivo: a lógica de leitura de sensores e envio de dados está acoplada, dificultando testes e modificações futuras.
-
-* Falta de Documentação e Comentários: o código não possui explicações suficientes, dificultando o entendimento.
+* Omitir participantes ou mensagens importantes para entender o cenário.
+* Não representar a ordem entre a leitura, a publicação e o sono profundo.
+* Tratar o broker como se fosse o próprio dashboard.
+* Afirmar que a mensagem foi recebida sem evidência de entrega.
+* Esquecer que, após despertar, o ESP32 reinicia e executa novamente o `setup()`.
+* Deixar de indicar que a conexão e a configuração do Node-RED influenciam a visualização dos dados.
 
 ## Livro: UML essencial : um breve guia para linguagem padrão, autor Martin Fowler
 ### Disponível na biblioteca virtual.
